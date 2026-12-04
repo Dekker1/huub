@@ -80,11 +80,11 @@ pub type IntLinearLessEqBounds<OV, IV> = IntLinearLessEqBoundsImpl<OV, IV, True>
 #[derive(Clone, Debug, DeepClone, Eq, Hash, PartialEq)]
 pub struct IntLinearLessEqBoundsImpl<OV: OverflowMode, IV, BV> {
 	/// Variables that are being summed
-	terms: Vec<IV>,
+	pub(crate) terms: Vec<IV>,
 	/// Maximum value of the sum can take
-	max: OV::Accumulator,
+	pub(crate) max: OV::Accumulator,
 	/// Reified variable, if any
-	reification: BV,
+	pub(crate) reification: BV,
 }
 
 /// Type alias for the reified version of the [`IntLinearLessEqBoundsImpl`]

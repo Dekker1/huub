@@ -17,6 +17,7 @@ pub mod int_set_contains;
 pub mod int_table;
 pub mod int_unique;
 pub mod int_value_precede;
+pub mod meta_implied;
 
 use std::{
 	any::Any,

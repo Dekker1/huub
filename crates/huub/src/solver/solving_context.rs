@@ -19,9 +19,9 @@ use crate::{
 	IntSet, IntVal,
 	actions::{
 		BoolInspectionActions, BoolPropagationActions, DecisionActions, DeferReasonActions,
-		IntDecisionActions, IntEvent, IntInspectionActions, IntPropagationActions,
-		PropagationActions, PropagationContext, ReasonActions, ReasoningContext, ReasoningEngine,
-		Trailed, TrailingActions,
+		IntDecisionActions, IntEvent, IntExplanationActions, IntInspectionActions,
+		IntPropagationActions, PropagationActions, PropagationContext, ReasonActions,
+		ReasoningContext, ReasoningEngine, Trailed, TrailingActions,
 	},
 	constraints::{Conflict, ConflictInner},
 	helpers::bytes::Bytes,
@@ -84,6 +84,9 @@ pub struct SolvingContext<'a> {
 	pub(crate) state: &'a mut State,
 	/// Current propagator being executed.
 	pub(crate) current_prop: PropagatorId,
+	/// Whether the trail is restored to the point of an earlier propagation,
+	/// which this context is used to explain.
+	pub(crate) rewound: bool,
 }
 
 /// The reason-build sink for the engine's [`SolvingContext`]: a reason closure
@@ -142,6 +145,9 @@ impl<'a> BoolPropagationActions<SolvingContext<'a>> for Decision<bool> {
 
 impl IntDecisionActions<SolvingContext<'_>> for Decision<IntVal> {
 	fn lit(&self, ctx: &mut SolvingContext<'_>, meaning: IntLitMeaning) -> View<bool> {
+		if ctx.rewound {
+			return ctx.rewound_lit(*self, meaning);
+		}
 		let var = &mut ctx.state.int_vars[self.idx()];
 		let polarity = var.polarity;
 		let new_var = |def: LazyLitDef| {
@@ -174,6 +180,49 @@ impl IntDecisionActions<SolvingContext<'_>> for Decision<IntVal> {
 			v
 		};
 		var.lit(meaning, new_var).0
+	}
+}
+
+impl IntExplanationActions<SolvingContext<'_>> for Decision<IntVal> {
+	fn lit_relaxed(
+		&self,
+		ctx: &SolvingContext<'_>,
+		mut meaning: IntLitMeaning,
+	) -> (View<bool>, IntLitMeaning) {
+		debug_assert!(
+			!matches!(meaning, IntLitMeaning::Eq(_)),
+			"relaxed integer literals are not yet supported for IntLitMeaning::Eq(_)"
+		);
+
+		let var_def = &ctx.state.int_vars[self.idx()];
+		// If we are looking for a not-equal literal, try and find it. Return it
+		// if we find it, otherwise defer to an order literal.
+		if let IntLitMeaning::NotEq(v) = meaning {
+			if let Some((bv, _)) = var_def.try_lit(meaning) {
+				return (bv, IntLitMeaning::NotEq(v));
+			}
+
+			let lb = var_def.lower_bound(&ctx.state.trail);
+			if v < lb {
+				meaning = IntLitMeaning::GreaterEq(v + 1);
+			} else {
+				debug_assert!(v > var_def.upper_bound(&ctx.state.trail));
+				meaning = IntLitMeaning::Less(v);
+			}
+		}
+		// Find the weakest existing order literal that implies the given
+		// meaning.
+		match meaning {
+			IntLitMeaning::GreaterEq(v) => {
+				let (bv, v) = var_def.greater_eq_lit_or_weaker(&ctx.state.trail, v);
+				(bv, IntLitMeaning::GreaterEq(v))
+			}
+			IntLitMeaning::Less(v) => {
+				let (bv, v) = var_def.less_lit_or_weaker(&ctx.state.trail, v);
+				(bv, IntLitMeaning::Less(v))
+			}
+			_ => unreachable!(),
+		}
 	}
 }
 
@@ -258,6 +307,26 @@ impl<'a> IntPropagationActions<SolvingContext<'a>> for Decision<IntVal> {
 }
 
 impl<'a> SolvingContext<'a> {
+	/// Create a new SolvingContext that is used to explain an earlier
+	/// propagation, for which the trail is restored to the point of that
+	/// propagation.
+	///
+	/// In this context [`IntDecisionActions::lit`] must only be asked for a
+	/// meaning that holds. When an order literal with that meaning does not
+	/// exist yet, the literal is introduced using
+	/// [`SolvingActions::new_lifted_lit`]. If the SAT solver does not allow
+	/// this, the weakest existing literal that implies the meaning and that
+	/// was already assigned at the point of the propagation is used (see
+	/// [`IntExplanationActions::lit_relaxed`]).
+	pub(crate) fn explaining(slv: &'a mut dyn SolvingActions, state: &'a mut State) -> Self {
+		Self {
+			slv,
+			state,
+			current_prop: PropagatorId::INVALID,
+			rewound: true,
+		}
+	}
+
 	/// Build a [`Conflict`] from a reason closure, tightening the yielded
 	/// [`View<bool>`] into [`Decision<bool>`].
 	pub(crate) fn make_conflict(
@@ -304,6 +373,7 @@ impl<'a> SolvingContext<'a> {
 			slv,
 			state,
 			current_prop: PropagatorId::INVALID,
+			rewound: false,
 		}
 	}
 
@@ -455,6 +525,85 @@ impl<'a> SolvingContext<'a> {
 		});
 		let _prev = self.state.trail.assign_lit(lit.0);
 		debug_assert_eq!(_prev, None);
+		self.state.trail.set_propagated(lit.0, true);
+	}
+
+	/// Get the literal for a `meaning` that holds on `iv`, when the trail is
+	/// restored to the point of an earlier propagation that is being
+	/// explained.
+	///
+	/// The literal with exactly the given meaning is used when it exists and
+	/// was already assigned at that point. Otherwise, if the SAT solver allows
+	/// it, the literal is introduced in the SAT solver as a literal that holds
+	/// right before the explained literal. The reason registered for it links
+	/// it to the literal of the current bound of `iv`, which implies it (see
+	/// [`EngineReason::Lifted`]). As a last resort, the weakest existing
+	/// literal that implies the meaning and that was assigned at that point is
+	/// used.
+	fn rewound_lit(&mut self, iv: Decision<IntVal>, meaning: IntLitMeaning) -> View<bool> {
+		assert!(
+			!matches!(meaning, IntLitMeaning::Eq(_)),
+			"equality literals cannot be created while explaining an earlier propagation"
+		);
+		let holds = |state: &State, bv: View<bool>| match bv.0 {
+			BoolView::Lit(lit) => state.trail.sat_value(lit.0) == Some(true),
+			BoolView::Const(b) => b,
+		};
+		let lb = iv.min(self);
+		// The literal of the current bound, which implies the meaning and is
+		// always assigned.
+		let bound = match meaning {
+			IntLitMeaning::GreaterEq(_) => iv.min_lit(self),
+			IntLitMeaning::NotEq(v) if v < lb => iv.min_lit(self),
+			_ => iv.max_lit(self),
+		};
+
+		match self.state.int_vars[iv.idx()].try_lit(meaning) {
+			Some((bv, _)) if holds(self.state, bv) => return bv,
+			// An existing literal that follows from the bounds can still be
+			// unassigned at the point of the propagation that is explained,
+			// when the SAT solver only assigned it afterwards.
+			Some(_) => {}
+			None if matches!(
+				meaning,
+				IntLitMeaning::GreaterEq(_) | IntLitMeaning::Less(_)
+			) =>
+			{
+				// The variable of an order literal represents `x < v`.
+				let positive = matches!(meaning, IntLitMeaning::Less(_));
+				if let Some(lit) = self.slv.new_lifted_lit(positive) {
+					let v = lit.var();
+					let state = &mut *self.state;
+					state.statistics.lazy_literals += 1;
+					state.trail.grow_to_boolvar(v);
+					let (bv, _) = state.int_vars[iv.idx()].lit(meaning, |def| {
+						trace_new_lit!(iv, def, v);
+						state.bool_to_int.insert_lazy(v, iv, def.meaning);
+						for cl in def.meaning.defining_clauses(
+							v.into(),
+							def.prev.map(Into::into),
+							def.next.map(Into::into),
+						) {
+							state.clauses.push_back(cl);
+						}
+						v
+					});
+					debug_assert_eq!(bv, View::from(Decision::<bool>(lit)));
+					// The SAT solver will ask for the reason of the new
+					// literal.
+					if let BoolView::Lit(bound) = bound.0 {
+						let _ = state
+							.reason_map
+							.insert(lit, EngineReason::Lifted { bound: bound.0 });
+					}
+					return bv;
+				}
+			}
+			None => {}
+		}
+
+		let (bv, _) = iv.lit_relaxed(self, meaning);
+		if holds(self.state, bv) { bv } else { bound }
 	}
 
 	/// Pop the next propagator from the queue and run it exactly once,
@@ -505,7 +654,7 @@ impl<'a> SolvingContext<'a> {
 				self.state.failed = true;
 				// Convert the conflict object into a conflict clause.
 				let mut clause: Vec<RawLit> = Vec::new();
-				conflict.explain(propagators, self.state, ClauseBuilder::new(&mut clause));
+				conflict.explain(propagators, self, ClauseBuilder::new(&mut clause));
 				self.state.conflict = Some(clause.into_boxed_slice());
 			}
 			if self.state.conflict.is_some() || !self.state.propagation_queue.is_empty() {

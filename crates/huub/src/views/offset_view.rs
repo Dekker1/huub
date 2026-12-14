@@ -144,7 +144,14 @@ where
 	Var: IntExplanationActions<Ctx>,
 {
 	fn lit_relaxed(&self, ctx: &Ctx, meaning: IntLitMeaning) -> (Ctx::Atom, IntLitMeaning) {
-		self.var.lit_relaxed(ctx, self.reverse_meaning(meaning))
+		let (atom, meaning) = self.var.lit_relaxed(ctx, self.reverse_meaning(meaning));
+		let meaning = match meaning {
+			IntLitMeaning::Eq(v) => IntLitMeaning::Eq(v + self.offset),
+			IntLitMeaning::NotEq(v) => IntLitMeaning::NotEq(v + self.offset),
+			IntLitMeaning::GreaterEq(v) => IntLitMeaning::GreaterEq(v + self.offset),
+			IntLitMeaning::Less(v) => IntLitMeaning::Less(v + self.offset),
+		};
+		(atom, meaning)
 	}
 }
 

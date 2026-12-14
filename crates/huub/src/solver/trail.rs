@@ -21,6 +21,9 @@ struct BoolStore {
 	value: Option<bool>,
 	/// The value of the variable, when it was untrailed.
 	restore: Option<bool>,
+	/// Whether the (last) assignment of the variable was made by a propagator
+	/// of the engine, and not by the SAT solver.
+	propagated: bool,
 }
 
 /// The trail and reason-trail lengths recorded when a decision level was
@@ -90,11 +93,12 @@ impl Trail {
 	/// the correct length (using [`Self::grow_to_boolvar`]).
 	pub(crate) fn assign_lit(&mut self, lit: RawLit) -> Option<bool> {
 		let var = lit.var();
-		let store = &mut self.sat_store[Self::sat_index(var)].value;
-		if let Some(val) = *store {
+		let store = &mut self.sat_store[Self::sat_index(var)];
+		if let Some(val) = store.value {
 			Some(if lit.is_negated() { !val } else { val })
 		} else {
-			*store = Some(!lit.is_negated());
+			store.value = Some(!lit.is_negated());
+			store.propagated = false;
 			self.push_trail(TrailEvent::SatAssignment(var));
 			None
 		}
@@ -160,6 +164,17 @@ impl Trail {
 		if idx >= self.sat_store.len() {
 			self.sat_store.resize(idx + 1, Default::default());
 		}
+	}
+
+	/// Return whether the (last) assignment of the variable of `lit` was made
+	/// by a propagator of the engine, and not by the SAT solver.
+	///
+	/// The answer does not depend on the position that the trail is restored
+	/// to.
+	pub(crate) fn is_propagated(&self, lit: RawLit) -> bool {
+		self.sat_store
+			.get(Self::sat_index(lit.var()))
+			.is_some_and(|store| store.propagated)
 	}
 
 	/// Notify the Trail of a backtracking operation.
@@ -280,6 +295,17 @@ impl Trail {
 			.get(Self::sat_index(lit.var()))
 			.and_then(|store| store.value)
 			.map(|x| if lit.is_negated() { !x } else { x })
+	}
+
+	/// Record whether the current assignment of the variable of `lit` was made
+	/// by a propagator of the engine.
+	///
+	/// # Warning
+	/// This method expects that the variable is assigned.
+	pub(crate) fn set_propagated(&mut self, lit: RawLit, propagated: bool) {
+		let store = &mut self.sat_store[Self::sat_index(lit.var())];
+		debug_assert!(store.value.is_some());
+		store.propagated = propagated;
 	}
 
 	/// Create a new trailed integer with initial value `val`

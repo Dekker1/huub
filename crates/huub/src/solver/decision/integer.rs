@@ -14,8 +14,7 @@ use rustc_hash::FxHashMap;
 use crate::{
 	IntSet, IntVal,
 	actions::{
-		BoolInspectionActions, IntDecisionActions, IntExplanationActions, IntInspectionActions,
-		Trailed, TrailingActions,
+		BoolInspectionActions, IntDecisionActions, IntInspectionActions, Trailed, TrailingActions,
 	},
 	solver::{
 		IntLitMeaning, Polarity, Solver,
@@ -242,44 +241,6 @@ impl<Sat: ExternalPropagation> IntDecisionActions<Solver<Sat>> for Decision<IntV
 		let (mut actions, mut engine) = ctx.as_parts_mut();
 		let mut ctx = SolvingContext::new(&mut actions, &mut engine.state);
 		IntDecisionActions::val_lit(self, &mut ctx)
-	}
-}
-
-impl IntExplanationActions<State> for Decision<IntVal> {
-	fn lit_relaxed(&self, ctx: &State, mut meaning: IntLitMeaning) -> (View<bool>, IntLitMeaning) {
-		debug_assert!(
-			!matches!(meaning, IntLitMeaning::Eq(_)),
-			"relaxed integer literals are not yet supported for IntLitMeaning::Eq(_)"
-		);
-
-		let var_def = &ctx.int_vars[self.idx()];
-		// If we are looking for a not-equal literal, try and find it. Return it
-		// if we find it, otherwise defer to an order literal.
-		if let IntLitMeaning::NotEq(v) = meaning {
-			if let Some((bv, _)) = var_def.try_lit(meaning) {
-				return (bv, IntLitMeaning::NotEq(v));
-			}
-
-			let lb = var_def.lower_bound(&ctx.trail);
-			if v < lb {
-				meaning = IntLitMeaning::GreaterEq(v + 1);
-			} else {
-				debug_assert!(v > var_def.upper_bound(&ctx.trail));
-				meaning = IntLitMeaning::Less(v);
-			}
-		}
-		// Find the strongest order literal that fits the given meaning.
-		match meaning {
-			IntLitMeaning::GreaterEq(v) => {
-				let (bv, v) = var_def.greater_eq_lit_or_weaker(&ctx.trail, v);
-				(bv, IntLitMeaning::GreaterEq(v))
-			}
-			IntLitMeaning::Less(v) => {
-				let (bv, v) = var_def.less_lit_or_weaker(&ctx.trail, v);
-				(bv, IntLitMeaning::Less(v))
-			}
-			_ => unreachable!(),
-		}
 	}
 }
 
@@ -618,8 +579,9 @@ impl IntDecision {
 		Decision<bool>: BoolInspectionActions<T>,
 	{
 		debug_assert!(v <= self.lower_bound(trail));
-		if v <= *self.domain.min().unwrap() {
-			return (true.into(), v);
+		let dom_min = *self.domain.min().unwrap();
+		if v <= dom_min {
+			return (true.into(), dom_min);
 		}
 
 		match &self.order_encoding {
@@ -663,8 +625,9 @@ impl IntDecision {
 		Decision<bool>: BoolInspectionActions<T>,
 	{
 		debug_assert!(v >= self.upper_bound(trail));
-		if v > *self.domain.max().unwrap() {
-			return (true.into(), v);
+		let dom_max = *self.domain.max().unwrap();
+		if v > dom_max {
+			return (true.into(), dom_max + 1);
 		}
 
 		match &self.order_encoding {

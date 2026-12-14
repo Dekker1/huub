@@ -7,7 +7,7 @@ use std::{any::TypeId, num::NonZero};
 
 use itertools::{Either, Itertools};
 use pindakaas::{
-	Lit as RawLit, Unsatisfiable,
+	Lit as RawLit,
 	constraint::{
 		linear::{Comparator, LimitComp, LinAggregator, LinExp, LinVariant, Linear},
 		propositional_logic::Formula,
@@ -19,9 +19,9 @@ use crate::{
 	actions::{
 		BoolAnalyzeActions, BoolInitActions, BoolInspectionActions, BoolPropagationActions,
 		BoolSimplificationActions, DeferReasonActions, InitActions, IntAnalyzeActions,
-		IntDecisionActions, IntEvent, IntInitActions, IntInspectionActions, IntPropCond,
-		IntPropagationActions, IntSimplificationActions, PostingActions, PropagationActions,
-		PropagationContext, ReasonActions, ReasoningContext, ReasoningEngine,
+		IntDecisionActions, IntEvent, IntExplanationActions, IntInitActions, IntInspectionActions,
+		IntPropCond, IntPropagationActions, IntSimplificationActions, PostingActions,
+		PropagationActions, PropagationContext, ReasonActions, ReasoningContext, ReasoningEngine,
 		SimplificationActions, Trailed, TrailingActions,
 	},
 	constraints::{
@@ -597,14 +597,23 @@ where
 			};
 			let unit = |lit| (lit, 1);
 
-			let (op, terms, rhs) = match LinAggregator::default().aggregate(slv, &bool_lin) {
-				Err(Unsatisfiable) => return Err(slv.error.take().unwrap()),
-				Ok(LinVariant::Cardinality(card)) => (
+			let Ok(aggregation) = LinAggregator::default().aggregate(&bool_lin) else {
+				return Err(slv.declare_conflict(NO_REASON).into());
+			};
+			let (clauses, counts, variant) = aggregation.into_parts();
+			// Only an aggregator that sorts literals with equal coefficients
+			// creates counts, which the default aggregator does not do.
+			debug_assert!(counts.is_empty());
+			for clause in clauses {
+				slv.add_clause(clause.into_iter().map(Decision))?;
+			}
+			let (op, terms, rhs) = match variant {
+				LinVariant::Cardinality(card) => (
 					map_cmp(card.comparator()),
 					card.iter_lits().map(unit).collect_vec(),
 					card.rhs(),
 				),
-				Ok(LinVariant::CardinalityOne(card)) => {
+				LinVariant::CardinalityOne(card) => {
 					if card.comparator() == Comparator::Equal {
 						slv.add_clause(card.iter_lits().map(Decision))?;
 					}
@@ -614,7 +623,7 @@ where
 						1,
 					)
 				}
-				Ok(LinVariant::BoolLinear(lin)) => (
+				LinVariant::BoolLinear(lin) => (
 					match lin.cmp() {
 						LimitComp::Equal => LinComparator::Equal,
 						LimitComp::LessEq => LinComparator::LessEq,
@@ -625,10 +634,10 @@ where
 						.collect_vec(),
 					lin.k(),
 				),
-				Ok(LinVariant::Trivial) => return Ok(()),
+				LinVariant::Trivial => return Ok(()),
 				// These variants require integer terms or a non-default
 				// aggregator configuration.
-				Ok(LinVariant::Count(_) | LinVariant::Linear(_)) => {
+				LinVariant::Count(_) | LinVariant::Linear(_) => {
 					unreachable!("aggregated Boolean linear constraint contains integer terms")
 				}
 			};
@@ -782,6 +791,64 @@ impl IntLinearLessEqBounds<OverflowPossible, solver::View<IntVal>> {
 	}
 }
 
+impl<OF, IV, BV> IntLinearLessEqBoundsImpl<OF, IV, BV>
+where
+	OF: OverflowMode,
+{
+	/// Add the lower bounds of all terms, except the term at index `skip`, to
+	/// `reason`, where the lower bounds are weakened by at most `slack` in
+	/// total.
+	///
+	/// This lifts the explanation: the reason `sum(terms) >= s` is still valid
+	/// when the sum of the lower bounds used is `slack` larger than `s`. The
+	/// slack is handed out greedily in the order of the terms. A term whose
+	/// lower bound can be weakened all the way to its initial lower bound no
+	/// longer takes part in the reason.
+	fn push_lifted_mins<Ctx, R>(
+		&self,
+		ctx: &mut Ctx,
+		reason: &mut R,
+		skip: Option<usize>,
+		mut slack: OF::Accumulator,
+	) where
+		Ctx: ReasoningContext + ?Sized,
+		IV: IntDecisionActions<Ctx> + IntExplanationActions<Ctx>,
+		R: ReasonActions<Ctx::Atom>,
+	{
+		let zero = OF::Accumulator::from(0);
+		for (j, t) in self.terms.iter().enumerate() {
+			if Some(j) == skip {
+				continue;
+			}
+			if slack <= zero {
+				reason.push(t.min_lit(ctx));
+				continue;
+			}
+			let lb = t.min(ctx);
+			// The subtraction can only fall below the range of `IntVal`.
+			let target = (OF::Accumulator::from(lb) - slack)
+				.try_into()
+				.unwrap_or(IntVal::MIN);
+			let atom = t.lit(ctx, IntLitMeaning::GreaterEq(target));
+			// Only the slack that the literal actually requires is used up. A
+			// literal without a meaning is trivially true, in which case the
+			// term is only weakened to its initial lower bound. If neither can
+			// be determined, then all slack is considered to be used.
+			let meaning = t
+				.lit_meaning(ctx, atom.clone())
+				.unwrap_or_else(|| t.lit_relaxed(ctx, IntLitMeaning::GreaterEq(target)).1);
+			let used = match meaning {
+				IntLitMeaning::GreaterEq(v) if v <= lb => {
+					OF::Accumulator::from(lb) - OF::Accumulator::from(v)
+				}
+				_ => slack,
+			};
+			slack -= used.min(slack);
+			reason.push(atom);
+		}
+	}
+}
+
 impl<OF, BV, E, IV> Propagator<E> for IntLinearLessEqBoundsImpl<OF, IV, BV>
 where
 	OF: OverflowMode,
@@ -798,8 +865,8 @@ where
 	)]
 	fn explain(
 		&mut self,
-		ctx: &mut E::ExplanationContext<'_>,
-		_: E::Atom,
+		ctx: &mut E::PropagationContext<'_>,
+		lit: E::Atom,
 		data: u64,
 		reason: &mut E::ReasonSink<'_>,
 	) {
@@ -809,9 +876,29 @@ where
 		debug_assert!(!const_true || i < self.terms.len());
 
 		reason.reserve(self.terms.len() - const_true as usize);
-		for (j, t) in self.terms.iter().enumerate() {
-			if j != i {
-				reason.push(t.min_lit(ctx));
+		if i < self.terms.len() {
+			// The explained literal `terms[i] < v` follows when the lower
+			// bounds of the other terms sum up to at least `max - v + 1`.
+			// Anything the current lower bounds have above that is slack.
+			let slack = match self.terms[i].lit_meaning(ctx, lit) {
+				Some(IntLitMeaning::Less(v)) => {
+					let others: OF::Accumulator = self
+						.terms
+						.iter()
+						.enumerate()
+						.filter(|&(j, _)| j != i)
+						.map(|(_, t)| OF::Accumulator::from(t.min(ctx)))
+						.sum();
+					others - (self.max - OF::Accumulator::from(v) + OF::Accumulator::from(1))
+				}
+				_ => OF::Accumulator::from(0),
+			};
+			self.push_lifted_mins(ctx, reason, Some(i), slack);
+		} else {
+			for (j, t) in self.terms.iter().enumerate() {
+				if j != i {
+					reason.push(t.min_lit(ctx));
+				}
 			}
 		}
 		if !const_true && i < self.terms.len() {
@@ -853,7 +940,10 @@ where
 			// greater than the right-hand-side value
 			if lb_sum > self.max {
 				self.reification.fix(ctx, false, |ctx, reason| {
-					reason.extend(self.terms.iter().map(|v| v.min_lit(ctx)));
+					// The constraint is violated as soon as the sum of
+					// the lower bounds is `max + 1`.
+					let slack = lb_sum - self.max - OF::Accumulator::from(1);
+					self.push_lifted_mins(ctx, reason, None, slack);
 				})?;
 			}
 		}
@@ -1193,20 +1283,162 @@ mod tests {
 	use std::num::NonZero;
 
 	use expect_test::expect;
+	use pindakaas::{
+		Lit as RawLit, Var as RawVar,
+		solver::propagation::{ClauseBuilder, Propagator as PropagatorExtension, SolvingActions},
+	};
 	use tracing_test::traced_test;
 
 	use crate::{
 		IntVal,
-		constraints::int_linear::{
-			DoubleIntVal, IntLinear, IntLinearLessEqBounds, IntLinearNotEqValue,
+		actions::{IntDecisionActions, IntInspectionActions, IntPropagationActions},
+		constraints::{
+			NO_REASON, Propagator,
+			int_linear::{
+				DoubleIntVal, IntLinear, IntLinearLessEqBounds, IntLinearLessEqBoundsImpl,
+				IntLinearLessEqImpBounds, IntLinearNotEqValue,
+			},
+		},
+		helpers::{
+			overflow::{OverflowImpossible, OverflowPossible},
+			true_type::True,
 		},
 		model::{Model, view::View},
-		solver::{LiteralStrategy, Solver},
+		solver::{
+			BoolView, Decision, IntLitMeaning, LiteralStrategy, Solver, View as SolverView,
+			engine::{Engine, EngineReason, EngineReasonSink},
+			solving_context::SolvingContext,
+		},
 	};
+
+	/// Solving actions for which the flag decides whether a literal can be
+	/// introduced during an explanation, like the SAT solver does when it
+	/// analyses a conflict.
+	struct LiftingActions<A>(A, bool);
 
 	#[test]
 	fn double_int_val() {
 		assert_eq!(size_of::<DoubleIntVal>(), 2 * size_of::<IntVal>());
+	}
+
+	/// Ask the engine for the reason clause of `lit`, and return the literals
+	/// that imply `lit`.
+	fn engine_reason(
+		engine: &mut Engine,
+		actions: &mut dyn SolvingActions,
+		lit: SolverView<bool>,
+	) -> Vec<SolverView<bool>> {
+		let lit = raw_lit(lit);
+		let mut clause = Vec::new();
+		engine.explain_propagation(actions, lit, ClauseBuilder::new(&mut clause));
+		assert_eq!(clause[0], lit);
+		clause[1..]
+			.iter()
+			.map(|&lit| Decision::<bool>(!lit).into())
+			.collect()
+	}
+
+	/// Explain the propagation `x < 1` by `2x + 2y + z <= 4`, where `y >= 1`
+	/// and `z >= 2` hold, returning the reason together with the views for
+	/// `y >= 1`, `z >= 1`, and `z >= 2`.
+	///
+	/// The propagation only requires `2y + z >= 3`, so the bounds leave a
+	/// slack of one, which a lifted explanation uses to weaken `z >= 2` to
+	/// `z >= 1`.
+	///
+	/// When `create` is `false`, the explanation is built for an earlier
+	/// propagation while the SAT solver does not allow new literals.
+	fn explain_lifted(
+		create: bool,
+		strategy: LiteralStrategy,
+	) -> (Vec<SolverView<bool>>, [SolverView<bool>; 3]) {
+		let mut slv: Solver = Solver::default();
+		let x = slv.new_int_decision(0..=2).order_literals(strategy).view();
+		let y = slv.new_int_decision(0..=2).order_literals(strategy).view();
+		let z = slv.new_int_decision(0..=3).order_literals(strategy).view();
+		let two = NonZero::new(2).unwrap();
+		let mut prop = IntLinearLessEqBoundsImpl::<OverflowImpossible, _, True> {
+			terms: vec![x * two, y * two, z],
+			max: 4,
+			reification: True,
+		};
+
+		let mut clause = Vec::new();
+		{
+			let (actions, mut engine) = slv.as_parts_mut();
+			let mut actions = LiftingActions(actions, false);
+			let engine = &mut *engine;
+			let mut ctx = SolvingContext::new(&mut actions, &mut engine.state);
+			y.tighten_min(&mut ctx, 1, NO_REASON).unwrap();
+			z.tighten_min(&mut ctx, 2, NO_REASON).unwrap();
+			let lit = x.lit(&mut ctx, IntLitMeaning::Less(1));
+			if !create {
+				// An existing weaker literal can only be used once the SAT
+				// solver has assigned it.
+				if let Some(z_ge_1) = z.try_lit(&ctx, IntLitMeaning::GreaterEq(1))
+					&& let BoolView::Lit(z_ge_1) = z_ge_1.0
+				{
+					let _ = ctx.state.trail.assign_lit(z_ge_1.0);
+				}
+				ctx = SolvingContext::explaining(&mut actions, &mut engine.state);
+			}
+			Propagator::<Engine>::explain(
+				&mut prop,
+				&mut ctx,
+				lit,
+				0,
+				&mut EngineReasonSink(ClauseBuilder::new(&mut clause)),
+			);
+		}
+		let reason = clause
+			.into_iter()
+			.map(|lit| Decision::<bool>(!lit).into())
+			.collect();
+		let expected = [
+			y.lit(&mut slv, IntLitMeaning::GreaterEq(1)),
+			z.lit(&mut slv, IntLitMeaning::GreaterEq(1)),
+			z.lit(&mut slv, IntLitMeaning::GreaterEq(2)),
+		];
+		(reason, expected)
+	}
+
+	/// Introduce the literal for `meaning` on `iv` like an explanation does,
+	/// and let the SAT solver assign it.
+	fn lifted_lit(
+		engine: &mut Engine,
+		actions: &mut dyn SolvingActions,
+		iv: SolverView<IntVal>,
+		meaning: IntLitMeaning,
+	) -> SolverView<bool> {
+		let lit = iv.lit(
+			&mut SolvingContext::explaining(actions, &mut engine.state),
+			meaning,
+		);
+		engine.state.clauses.clear();
+		engine.notify_assignment(&[raw_lit(lit)]);
+		lit
+	}
+
+	/// Run the propagators of the engine until fixpoint, where the SAT solver
+	/// accepts every propagated literal.
+	fn propagate_all(engine: &mut Engine, actions: &mut dyn SolvingActions) {
+		loop {
+			// The clauses that define new literals are not required here.
+			engine.state.clauses.clear();
+			match engine.propagate(actions) {
+				Some(lit) => engine.notify_assignment(&[lit]),
+				None if engine.state.clauses.is_empty() => break,
+				None => {}
+			}
+		}
+	}
+
+	/// Return the literal of a view that is not a constant.
+	fn raw_lit(lit: SolverView<bool>) -> RawLit {
+		match lit.0 {
+			BoolView::Lit(lit) => lit.0,
+			BoolView::Const(_) => panic!("the literal is a constant"),
+		}
 	}
 
 	#[test]
@@ -1245,6 +1477,166 @@ mod tests {
 		prb.linear(-a).le(-2).reified_by(r).post().unwrap();
 
 		prb.expect_solutions(&[a], expect![[r#"1"#]]);
+	}
+
+	#[test]
+	fn test_linear_explain_lifted() {
+		// The weaker literal is created when the SAT solver allows it.
+		let (reason, [y_ge_1, z_ge_1, _]) = explain_lifted(true, LiteralStrategy::Lazy);
+		assert_eq!(reason, vec![y_ge_1, z_ge_1]);
+		let (reason, [y_ge_1, z_ge_1, _]) = explain_lifted(true, LiteralStrategy::Eager);
+		assert_eq!(reason, vec![y_ge_1, z_ge_1]);
+	}
+
+	#[test]
+	fn test_linear_explain_lifted_existing_literals() {
+		// When the SAT solver does not allow new literals, a weaker literal is
+		// still used if it already exists and holds. Otherwise, the current
+		// bound is used.
+		let (reason, [y_ge_1, z_ge_1, _]) = explain_lifted(false, LiteralStrategy::Eager);
+		assert_eq!(reason, vec![y_ge_1, z_ge_1]);
+		let (reason, [y_ge_1, _, z_ge_2]) = explain_lifted(false, LiteralStrategy::Lazy);
+		assert_eq!(reason, vec![y_ge_1, z_ge_2]);
+	}
+
+	/// A literal that an explanation introduced as a weaker form of a bound
+	/// literal is explained by the propagator that propagated the bound
+	/// literal, which gives a more general reason.
+	#[test]
+	fn test_linear_explain_lifted_literal() {
+		for negate in [false, true] {
+			let mut slv: Solver = Solver::default();
+			// The first term is `x`, or `-x` for an `x` with the mirrored
+			// domain.
+			let x = if negate {
+				-slv.new_int_decision(-4..=0).view()
+			} else {
+				slv.new_int_decision(0..=4).view()
+			};
+			let y = slv.new_int_decision(0..=4).view();
+			let z = slv.new_int_decision(0..=4).view();
+			IntLinearLessEqBounds::post(&mut slv, vec![x, y, z], 4);
+			let y_ge_2 = y.lit(&mut slv, IntLitMeaning::GreaterEq(2));
+			let z_ge_1 = z.lit(&mut slv, IntLitMeaning::GreaterEq(1));
+
+			let (bound_reason, weak_reason, y_reason) = {
+				let (actions, mut engine) = slv.as_parts_mut();
+				let mut actions = LiftingActions(actions, true);
+				let engine = &mut *engine;
+				// The SAT solver decides `y >= 2` and `z >= 1`.
+				engine.state.clauses.clear();
+				engine.notify_new_decision_level();
+				engine.notify_assignment(&[raw_lit(y_ge_2), raw_lit(z_ge_1)]);
+				// The propagator finds `x < 2`.
+				propagate_all(engine, &mut actions);
+				assert_eq!(x.max(&engine.state), 1);
+				let x_lt_2 = x.max_lit(&engine.state);
+				let bound_reason = engine_reason(engine, &mut actions, x_lt_2);
+
+				// Another explanation introduces `x < 3`. Its reason only
+				// requires `y + z >= 2`, so `y >= 2` is weakened to `y >= 1`.
+				engine.state.trail.reset_to_trail_head();
+				let x_lt_3 = lifted_lit(engine, &mut actions, x, IntLitMeaning::Less(3));
+				let weak_reason = engine_reason(engine, &mut actions, x_lt_3);
+
+				// `y >= 2` was not propagated by a propagator, so the reason of
+				// the new literal `y >= 1` is `y >= 2` itself.
+				let y_ge_1 = weak_reason[0];
+				engine.state.clauses.clear();
+				engine.notify_assignment(&[raw_lit(y_ge_1)]);
+				let y_reason = engine_reason(engine, &mut actions, y_ge_1);
+				(bound_reason, weak_reason, y_reason)
+			};
+
+			let y_ge_1 = y.lit(&mut slv, IntLitMeaning::GreaterEq(1));
+			assert_eq!(bound_reason, vec![y_ge_2, z_ge_1]);
+			assert_eq!(weak_reason, vec![y_ge_1, z_ge_1]);
+			assert_eq!(y_reason, vec![y_ge_2]);
+		}
+	}
+
+	/// A lazy reason that is left from an earlier propagation of the bound
+	/// literal must not be used when the SAT solver assigned the bound
+	/// literal itself.
+	#[test]
+	fn test_linear_explain_lifted_literal_stale_reason() {
+		let mut slv: Solver = Solver::default();
+		let x = slv.new_int_decision(0..=4).view();
+		let y = slv.new_int_decision(0..=4).view();
+		let z = slv.new_int_decision(0..=4).view();
+		IntLinearLessEqBounds::post(&mut slv, vec![x, y, z], 4);
+		let y_ge_2 = y.lit(&mut slv, IntLitMeaning::GreaterEq(2));
+		let z_ge_1 = z.lit(&mut slv, IntLitMeaning::GreaterEq(1));
+
+		let (actions, mut engine) = slv.as_parts_mut();
+		let mut actions = LiftingActions(actions, true);
+		let engine = &mut *engine;
+		engine.state.clauses.clear();
+		engine.notify_new_decision_level();
+		engine.notify_new_decision_level();
+		engine.notify_assignment(&[raw_lit(y_ge_2), raw_lit(z_ge_1)]);
+		propagate_all(engine, &mut actions);
+		let x_lt_2 = x.max_lit(&engine.state);
+		let raw = raw_lit(x_lt_2);
+		assert!(matches!(
+			engine.state.reason_map.get(&raw),
+			Some(EngineReason::Lazy { .. })
+		));
+
+		// The propagation is undone, and the SAT solver then decides `x < 2`.
+		engine.notify_backtrack(1, false);
+		engine.notify_new_decision_level();
+		engine.notify_assignment(&[raw]);
+		assert_eq!(x.max(&engine.state), 1);
+
+		let x_lt_3 = lifted_lit(engine, &mut actions, x, IntLitMeaning::Less(3));
+		assert_eq!(engine_reason(engine, &mut actions, x_lt_3), vec![x_lt_2]);
+	}
+
+	/// The reason for a reification that is propagated to be false is lifted
+	/// using the amount by which the lower bounds exceed the right-hand side.
+	#[test]
+	fn test_linear_explain_lifted_reification() {
+		let mut slv: Solver = Solver::default();
+		let x = slv.new_int_decision(0..=3).view();
+		let y = slv.new_int_decision(0..=3).view();
+		let z = slv.new_int_decision(0..=3).view();
+		let r = slv.new_bool_decision();
+		IntLinearLessEqImpBounds::<OverflowPossible, _, Decision<bool>>::post(
+			&mut slv,
+			vec![x, y, z],
+			3,
+			r.into(),
+		);
+
+		let reason = {
+			let (mut actions, mut engine) = slv.as_parts_mut();
+			let engine = &mut *engine;
+			let mut ctx = SolvingContext::new(&mut actions, &mut engine.state);
+			for v in [x, y, z] {
+				v.tighten_min(&mut ctx, 2, NO_REASON).unwrap();
+			}
+			ctx.state.propagation_queue.clear();
+			ctx.run_next_propagator(&mut engine.propagators).unwrap();
+			let propagation = engine.state.propagation_queue.pop_front().unwrap();
+			assert_eq!(propagation.lit, (!r).0);
+			let Some(EngineReason::Small { len, lits }) = propagation.reason else {
+				panic!("unexpected reason {:?}", propagation.reason)
+			};
+			lits[..len as usize]
+				.iter()
+				.map(|lit| SolverView::from(Decision::<bool>(!lit.unwrap())))
+				.collect::<Vec<_>>()
+		};
+		// The lower bounds sum up to six, where four suffices to violate the
+		// constraint. The slack of two removes `x >= 2` from the reason.
+		assert_eq!(
+			reason,
+			vec![
+				y.lit(&mut slv, IntLitMeaning::GreaterEq(2)),
+				z.lit(&mut slv, IntLitMeaning::GreaterEq(2)),
+			]
+		);
 	}
 
 	#[test]
@@ -1329,6 +1721,28 @@ mod tests {
 		assert!(prb.linear(a * 2 + b + c).le(3).post().is_err());
 	}
 
+	/// Lifted explanations must not change the solutions that are found.
+	#[test]
+	#[traced_test]
+	fn test_linear_lifted_sat() {
+		let mut slv = Solver::default();
+		let a = slv.new_int_decision(0..=3).view();
+		let b = slv.new_int_decision(0..=3).view();
+		let c = slv.new_int_decision(0..=3).view();
+
+		let two = NonZero::new(2).unwrap();
+		IntLinearLessEqBounds::post(&mut slv, vec![a * two, b * two, c], 4);
+		IntLinearLessEqBounds::post(&mut slv, vec![-a, -b, -c], -3);
+
+		slv.expect_solutions(
+			&[a, b, c],
+			expect![[r#"
+			0, 0, 3
+			0, 1, 2
+			1, 0, 2"#]],
+		);
+	}
+
 	#[test]
 	#[traced_test]
 	fn test_linear_ne_sat() {
@@ -1360,6 +1774,78 @@ mod tests {
 		2, 1, 2
 		2, 2, 1
 		2, 2, 2"#]],
+		);
+	}
+
+	/// Check the solutions of reified linear constraints with negative,
+	/// non-unit coefficients.
+	#[test]
+	#[traced_test]
+	fn test_linear_reified_negative_coefficients() {
+		let mut slv: Solver = Solver::default();
+		let a = slv.new_int_decision(0..=3).view();
+		let b = slv.new_int_decision(0..=3).view();
+		let c = slv.new_int_decision(0..=3).view();
+		let r = slv.new_bool_decision();
+
+		// r -> 3a + 2b + c >= 9, and not r -> 3a + 2b + c <= 4.
+		let terms = vec![
+			a * NonZero::new(-3).unwrap(),
+			b * NonZero::new(-2).unwrap(),
+			-c,
+		];
+		IntLinearLessEqImpBounds::<OverflowPossible, _, Decision<bool>>::post(
+			&mut slv,
+			terms.clone(),
+			-9,
+			r.into(),
+		);
+		IntLinearLessEqImpBounds::<OverflowPossible, _, Decision<bool>>::post(
+			&mut slv,
+			terms.into_iter().map(|t| -t).collect::<Vec<_>>(),
+			4,
+			(!r).into(),
+		);
+		// a + b + c >= 4
+		IntLinearLessEqBounds::post(&mut slv, vec![-a, -b, -c], -4);
+
+		slv.expect_solutions(
+			&[a, b, c],
+			expect![[r#"
+    0, 3, 3
+    1, 2, 2
+    1, 2, 3
+    1, 3, 0
+    1, 3, 1
+    1, 3, 2
+    1, 3, 3
+    2, 0, 3
+    2, 1, 1
+    2, 1, 2
+    2, 1, 3
+    2, 2, 0
+    2, 2, 1
+    2, 2, 2
+    2, 2, 3
+    2, 3, 0
+    2, 3, 1
+    2, 3, 2
+    2, 3, 3
+    3, 0, 1
+    3, 0, 2
+    3, 0, 3
+    3, 1, 0
+    3, 1, 1
+    3, 1, 2
+    3, 1, 3
+    3, 2, 0
+    3, 2, 1
+    3, 2, 2
+    3, 2, 3
+    3, 3, 0
+    3, 3, 1
+    3, 3, 2
+    3, 3, 3"#]],
 		);
 	}
 
@@ -1475,5 +1961,30 @@ mod tests {
 		true, 2, 2, 1
 		true, 2, 2, 2"#]],
 		);
+	}
+
+	impl<A: SolvingActions> SolvingActions for LiftingActions<A> {
+		fn is_decision(&mut self, lit: RawLit) -> bool {
+			self.0.is_decision(lit)
+		}
+
+		fn new_lifted_lit(&mut self, positive: bool) -> Option<RawLit> {
+			self.1.then(|| {
+				let lit: RawLit = self.0.new_observed_var().into();
+				if positive { lit } else { !lit }
+			})
+		}
+
+		fn new_observed_var(&mut self) -> RawVar {
+			self.0.new_observed_var()
+		}
+
+		fn phase(&mut self, lit: RawLit) {
+			self.0.phase(lit);
+		}
+
+		fn unphase(&mut self, lit: RawLit) {
+			self.0.unphase(lit);
+		}
 	}
 }

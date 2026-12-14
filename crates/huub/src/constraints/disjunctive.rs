@@ -253,7 +253,7 @@ where
 {
 	fn explain(
 		&mut self,
-		ctx: &mut E::ExplanationContext<'_>,
+		ctx: &mut E::PropagationContext<'_>,
 		lit: E::Atom,
 		data: u64,
 		reason: &mut E::ReasonSink<'_>,
@@ -304,7 +304,7 @@ impl<I> DisjunctivePropagator<I> {
 	/// paper by Vilim (2005).
 	fn explain_edge_finding<E>(
 		&mut self,
-		ctx: &mut E::ExplanationContext<'_>,
+		ctx: &mut E::PropagationContext<'_>,
 		task_no: usize,
 		earliest_start: i64,
 		latest_completion: i64,
@@ -377,7 +377,7 @@ impl<I> DisjunctivePropagator<I> {
 	/// paper by Vilim (2005).
 	fn explain_not_last<E>(
 		&mut self,
-		ctx: &mut E::ExplanationContext<'_>,
+		ctx: &mut E::PropagationContext<'_>,
 		task_no: usize,
 		earliest_start: i64,
 		updated_lct_i: i64,
@@ -479,7 +479,7 @@ impl<I> DisjunctivePropagator<I> {
 	/// For details, refer to the CPAIOR paper by Vilim (2005).
 	fn explain_precedence<E>(
 		&mut self,
-		ctx: &mut E::ExplanationContext<'_>,
+		ctx: &mut E::PropagationContext<'_>,
 		task_no: usize,
 		earliest_start: i64,
 		latest_start: i64,
@@ -1098,7 +1098,7 @@ where
 	)]
 	fn explain(
 		&mut self,
-		ctx: &mut E::ExplanationContext<'_>,
+		ctx: &mut E::PropagationContext<'_>,
 		_: E::Atom,
 		data: u64,
 		reason: &mut E::ReasonSink<'_>,

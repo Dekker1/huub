@@ -39,7 +39,8 @@ use crate::{
 	model::{self, Model},
 	solver::{
 		self,
-		engine::{Engine, EngineReasonSink, State},
+		engine::{Engine, EngineReasonSink},
+		solving_context::SolvingContext,
 	},
 };
 
@@ -59,7 +60,6 @@ pub trait BoolSolverActions<E>
 where
 	E: ReasoningEngine + ?Sized,
 	Self: for<'a> BoolInitActions<E::InitializationContext<'a>>
-		+ for<'a> BoolInspectionActions<E::ExplanationContext<'a>>
 		+ for<'a> BoolInspectionActions<E::NotificationContext<'a>>
 		+ for<'a> BoolPropagationActions<E::PropagationContext<'a>>
 		+ Into<E::Atom>,
@@ -158,7 +158,7 @@ pub trait IntSolverActions<E>
 where
 	E: ReasoningEngine + ?Sized,
 	Self: for<'a> IntInitActions<E::InitializationContext<'a>>
-		+ for<'a> IntExplanationActions<E::ExplanationContext<'a>>
+		+ for<'a> IntExplanationActions<E::PropagationContext<'a>>
 		+ for<'a> IntInspectionActions<E::NotificationContext<'a>>
 		+ for<'a> IntPropagationActions<E::PropagationContext<'a>>,
 {
@@ -237,14 +237,31 @@ pub trait Propagator<E: ReasoningEngine + ?Sized>: Any + Debug + DynDeepClone {
 	///
 	/// The method is called with the data that was passed to the
 	/// [`DeferReasonActions::defer`](crate::actions::DeferReasonActions::defer)
-	/// method, and the literal that was propagated. If the `lit` argument is
-	/// `None`, then the reason was used to explain `false`.
+	/// method, and the literal to explain.
 	///
-	/// The state of the solver is reverted to the state before the propagation
-	/// of the `lit` to be explained.
+	/// The literal to explain is the literal that was propagated, or a weaker
+	/// literal on the same decision that the propagated literal implies. The
+	/// engine asks for the latter when an earlier explanation introduced the
+	/// weaker literal. A propagator that uses the meaning of `lit` can then
+	/// give a more general reason. A reason for the propagated literal is
+	/// always a valid answer.
+	///
+	/// The state of the solver is reverted to the state before the
+	/// propagation that deferred the reason.
+	///
+	/// The `context` is the same context that is given to a reason closure
+	/// during propagation, so that both can build a reason in the same way.
+	/// It must only be used to inspect the state and to build the reason, not
+	/// to propagate.
+	///
+	/// [`IntDecisionActions::lit`](crate::actions::IntDecisionActions::lit)
+	/// must only be asked for a meaning that holds. It introduces the literal
+	/// when the SAT solver allows this, and otherwise yields the weakest
+	/// existing literal that implies the requested meaning (see
+	/// [`IntExplanationActions::lit_relaxed`]).
 	fn explain(
 		&mut self,
-		context: &mut E::ExplanationContext<'_>,
+		context: &mut E::PropagationContext<'_>,
 		lit: E::Atom,
 		data: u64,
 		reason: &mut E::ReasonSink<'_>,
@@ -358,7 +375,6 @@ where
 	E: ReasoningEngine + ?Sized,
 	Self: DeepClone
 		+ for<'a> BoolInitActions<E::InitializationContext<'a>>
-		+ for<'a> BoolInspectionActions<E::ExplanationContext<'a>>
 		+ for<'a> BoolInspectionActions<E::NotificationContext<'a>>
 		+ for<'a> BoolPropagationActions<E::PropagationContext<'a>>
 		+ Into<E::Atom>,
@@ -393,7 +409,7 @@ impl Conflict<solver::Decision<bool>> {
 	pub(crate) fn explain(
 		&self,
 		props: &mut [BoxedPropagator],
-		actions: &mut State,
+		actions: &mut SolvingContext<'_>,
 		mut clause: ClauseBuilder<'_>,
 	) {
 		match &self.0 {
@@ -448,7 +464,7 @@ where
 	E: ReasoningEngine + ?Sized,
 	I: DeepClone
 		+ for<'a> IntInitActions<E::InitializationContext<'a>>
-		+ for<'a> IntExplanationActions<E::ExplanationContext<'a>>
+		+ for<'a> IntExplanationActions<E::PropagationContext<'a>>
 		+ for<'a> IntInspectionActions<E::NotificationContext<'a>>
 		+ for<'a> IntPropagationActions<E::PropagationContext<'a>>,
 {

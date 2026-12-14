@@ -458,6 +458,16 @@ where
 	E: ReasoningEngine,
 	model::View<IntVal>: IntSolverActions<E>,
 {
+	fn explain(
+		&mut self,
+		ctx: &mut E::PropagationContext<'_>,
+		lit: E::Atom,
+		data: u64,
+		reason: &mut E::ReasonSink<'_>,
+	) {
+		self.propagator.explain(ctx, lit, data, reason);
+	}
+
 	fn initialize(&mut self, ctx: &mut E::InitializationContext<'_>) {
 		self.propagator.initialize(ctx);
 	}
@@ -588,6 +598,17 @@ where
 	I3: IntSolverActions<E>,
 	I4: IntSolverActions<E>,
 {
+	fn explain(
+		&mut self,
+		ctx: &mut E::PropagationContext<'_>,
+		_: E::Atom,
+		data: u64,
+		reason: &mut E::ReasonSink<'_>,
+	) {
+		// Only the time-table propagation defers its reasons.
+		self.explain_time_table(ctx, data, reason);
+	}
+
 	fn initialize(&mut self, ctx: &mut E::InitializationContext<'_>) {
 		ctx.set_priority(PriorityLevel::Low);
 		for v in &self.start_times {

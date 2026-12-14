@@ -49,16 +49,29 @@ pub enum IntEvent {
 }
 
 /// Actions available to [`Propagator`](crate::constraints::Propagator) and
-/// [`Constraint`](crate::constraints::Constraint) implementations in
-/// [`ReasoningEngine::ExplanationContext`](crate::actions::ReasoningEngine::ExplanationContext) for
-/// integer decision variables.
+/// [`Constraint`](crate::constraints::Constraint) implementations for integer
+/// decision variables whenever a reason is built: both in the reason closures
+/// given during propagation, and in
+/// [`Propagator::explain`](crate::constraints::Propagator::explain).
 pub trait IntExplanationActions<Context>: IntInspectionActions<Context>
 where
 	Context: ReasoningContext + ?Sized,
 {
-	/// Get a Boolean view that represents the given meaning (that is currently
-	/// `true`) on the integer view, or a relaxation if the literal does not yet
-	/// exist.
+	/// Get the weakest existing Boolean view that currently holds and that
+	/// implies the given `meaning` (which must currently hold) on the integer
+	/// view, together with the meaning that the returned view represents.
+	///
+	/// This never creates a literal. Use
+	/// [`IntDecisionActions::lit`] to get (or create) the literal that
+	/// represents exactly the given `meaning`.
+	///
+	/// The returned meaning always holds when the returned view holds, and it
+	/// implies `meaning`. Where possible, it is the exact meaning of the
+	/// returned view. In particular, if `meaning` holds for every value in the
+	/// initial domain of an integer decision, then the returned view is
+	/// trivially true and the returned meaning is the corresponding bound of
+	/// the initial domain. An implementation that cannot determine the exact
+	/// meaning returns the given `meaning`.
 	fn lit_relaxed(&self, ctx: &Context, meaning: IntLitMeaning) -> (Context::Atom, IntLitMeaning);
 
 	/// Get the Boolean view that represents the current assignment of the
@@ -238,7 +251,14 @@ where
 	Ctx::Atom: From<bool>,
 {
 	fn lit_relaxed(&self, ctx: &Ctx, meaning: IntLitMeaning) -> (Ctx::Atom, IntLitMeaning) {
-		(self.try_lit(ctx, meaning).unwrap(), meaning)
+		// A constant never requires any relaxation, so the meaning reported is
+		// the tightest one that holds.
+		let tight = match meaning {
+			IntLitMeaning::GreaterEq(_) => IntLitMeaning::GreaterEq(*self),
+			IntLitMeaning::Less(_) => IntLitMeaning::Less(*self + 1),
+			m => m,
+		};
+		(self.try_lit(ctx, meaning).unwrap(), tight)
 	}
 }
 

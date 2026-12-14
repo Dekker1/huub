@@ -93,7 +93,9 @@ pub struct Engine {
 ///
 /// Reasons of up to three literals are stored inline (`Small`); longer ones are
 /// a slice `begin..begin + len` of the [`Trail`]'s reason arena (`Eager`); a
-/// `Lazy` reason is recomputed by the propagator on demand.
+/// `Lazy` reason is recomputed by the propagator on demand; a `Lifted` reason
+/// links a literal that was introduced by an explanation to the literal that
+/// implies it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum EngineReason {
 	/// Deferred reason: the propagator recomputes it from `data` on demand.
@@ -102,6 +104,16 @@ pub(crate) enum EngineReason {
 		propagator: u32,
 		/// Data passed back to the propagator to compute the reason.
 		data: u64,
+	},
+	/// The literal was introduced by an explanation as a weaker form of the
+	/// literal `bound`, the bound of the same integer decision at that point.
+	///
+	/// When `bound` was propagated with a `Lazy` reason, the propagator is
+	/// asked to explain the weaker literal directly, which allows for a more
+	/// general reason. Otherwise, the reason is `bound` itself.
+	Lifted {
+		/// The literal that implies the explained literal.
+		bound: RawLit,
 	},
 	/// 1–3 literals stored inline (no arena allocation).
 	Small {
@@ -272,22 +284,24 @@ impl Engine {
 	/// (DEBUG ONLY) Check that the reason of a propagated literal contains only
 	/// known true literals
 	#[cfg(debug_assertions)]
-	fn debug_check_reason(&mut self, lit: RawLit) {
+	fn debug_check_reason(&mut self, slv: &mut dyn SolvingActions, lit: RawLit) {
 		use rustc_hash::FxHashSet;
 
 		use crate::actions::BoolInspectionActions;
 
 		if let Some(reason) = self.state.reason_map.get(&lit).copied() {
-			// If reason is lazy, go to the assignment level of the literal.
+			// A lazy reason is not checked, because its explanation can
+			// introduce literals in the SAT solver, which is not possible at
+			// this point.
 			if let EngineReason::Lazy { .. } = reason {
-				self.state.trail.goto_assign_lit(lit);
+				return;
 			}
 			// Reason is in the form (a /\ b /\ ...), which then forms the
 			// implication (a /\ b /\ ...) -> lit
 			let mut clause: Clause<RawLit> = Vec::new();
 			reason.explain(
 				&mut self.propagators,
-				&mut self.state,
+				&mut SolvingContext::explaining(slv, &mut self.state),
 				lit,
 				ClauseBuilder::new(&mut clause),
 			);
@@ -332,10 +346,6 @@ impl Engine {
 					"Literal {} in Reason for {lit} is {val:?}, but should be known true",
 					!l,
 				);
-			}
-			// If reason is lazy, return to current level
-			if let EngineReason::Lazy { .. } = reason {
-				self.state.trail.reset_to_trail_head();
 			}
 		} else {
 			debug_assert_eq!(
@@ -564,25 +574,40 @@ impl PropagatorExtension for Engine {
 		SearchDecision::Free
 	}
 
-	fn explain_propagation(&mut self, propagated_lit: RawLit, mut clause: ClauseBuilder<'_>) {
+	fn explain_propagation(
+		&mut self,
+		slv: &mut dyn SolvingActions,
+		propagated_lit: RawLit,
+		mut clause: ClauseBuilder<'_>,
+	) {
 		// Find the stored reason, if any. When there is none, the reason clause
 		// is the unit clause `{propagated_lit}`; otherwise
 		// `EngineReason::explain` the full clause.
-		let Some(r) = self.state.reason_map.remove(&propagated_lit) else {
+		//
+		// The reason is not removed, because a literal that is introduced by a
+		// later explanation can still require it (see `EngineReason::Lifted`).
+		let Some(mut r) = self.state.reason_map.get(&propagated_lit).copied() else {
 			clause.push(propagated_lit);
 			return;
 		};
+		// A literal that was introduced as a weaker form of a bound literal is
+		// explained by the propagator that propagated the bound literal, at the
+		// point of that propagation.
+		let mut assigned = propagated_lit;
+		if let EngineReason::Lifted { bound } = r
+			&& let Some(lazy) = self.state.lazy_propagation_reason(bound)
+		{
+			r = lazy;
+			assigned = bound;
+		}
 		// If the reason is lazy, restore the current state to the state when
 		// the propagation happened before explaining.
 		if let EngineReason::Lazy { .. } = r {
-			self.state.trail.goto_assign_lit(propagated_lit);
+			self.state.trail.goto_assign_lit(assigned);
 		}
-		r.explain(
-			&mut self.propagators,
-			&mut self.state,
-			propagated_lit,
-			clause,
-		);
+		// The explanation can introduce the literals that it requires.
+		let mut ctx = SolvingContext::explaining(slv, &mut self.state);
+		r.explain(&mut self.propagators, &mut ctx, propagated_lit, clause);
 	}
 
 	fn notify_assignment(&mut self, lits: &[RawLit]) {
@@ -612,7 +637,13 @@ impl PropagatorExtension for Engine {
 						.iter()
 						.position(|event| event.lit == lit)
 						.and_then(|pos| self.state.propagation_queue.remove(pos))
-						.and_then(|event| event.event),
+						.and_then(|event| {
+							// The SAT solver assigned the literal itself, so
+							// the reason of the propagation is never
+							// registered.
+							self.state.trail.set_propagated(lit, false);
+							event.event
+						}),
 				},
 				None => None,
 			};
@@ -828,7 +859,7 @@ impl PropagatorExtension for Engine {
 			{
 				// (DEBUG ONLY) Ensure the literal's explanation is valid in its
 				// trail position.
-				self.debug_check_reason(lit);
+				self.debug_check_reason(slv, lit);
 			}
 			self.state.last_propagated = Some((lit, event));
 			Some(lit)
@@ -874,7 +905,6 @@ impl PropagatorExtensionConfig for Engine {
 impl ReasoningEngine for Engine {
 	type Atom = View<bool>;
 	type Conflict = Conflict<Decision<bool>>;
-	type ExplanationContext<'a> = State;
 	type InitializationContext<'a> = InitializationContext<'a>;
 	type NotificationContext<'a> = State;
 	type PropagationContext<'a> = SolvingContext<'a>;
@@ -892,31 +922,32 @@ impl EngineReason {
 	/// A `Small`/`Eager` reason is already stored in clausal form, so its
 	/// literals are directly emitted; a `Lazy` (conjunctive) reason is
 	/// recomputed by the propagator, directly negated using [`ReasonSink`].
-	fn explain(
+	pub(crate) fn explain(
 		self,
 		props: &mut [BoxedPropagator],
-		state: &mut State,
+		ctx: &mut SolvingContext<'_>,
 		head: RawLit,
 		mut clause: ClauseBuilder<'_>,
 	) {
 		clause.push(head);
 		match self {
+			EngineReason::Lifted { bound } => clause.push(!bound),
 			EngineReason::Small { len, lits } => {
 				clause.extend(lits.iter().take(len as usize).map(|lit| lit.unwrap()));
 			}
 			EngineReason::Eager { begin, len } => {
 				let (begin, len) = (begin as usize, len as usize);
 				debug_assert!(
-					begin + len <= state.trail.reason_trail.len(),
+					begin + len <= ctx.state.trail.reason_trail.len(),
 					"stale reason range into the arena"
 				);
-				let slice = &state.trail.reason_trail[begin..begin + len];
+				let slice = &ctx.state.trail.reason_trail[begin..begin + len];
 				clause.extend(slice.iter().copied());
 			}
 			EngineReason::Lazy { propagator, data } => {
 				let mut explanation = EngineReasonSink(clause);
 				props[propagator as usize].explain(
-					state,
+					ctx,
 					Decision(head).into(),
 					data,
 					&mut explanation,
@@ -1051,6 +1082,22 @@ impl State {
 			Some(m) => m,
 		};
 		Some((iv, meaning))
+	}
+
+	/// Return the lazy reason with which the current assignment of `lit` was
+	/// propagated, if any.
+	///
+	/// A reason in [`Self::reason_map`] can be left from an earlier assignment
+	/// of `lit`. It is only used when a propagator made the current
+	/// assignment.
+	fn lazy_propagation_reason(&self, lit: RawLit) -> Option<EngineReason> {
+		if !self.trail.is_propagated(lit) {
+			return None;
+		}
+		self.reason_map
+			.get(&lit)
+			.copied()
+			.filter(|r| matches!(r, EngineReason::Lazy { .. }))
 	}
 
 	/// Internal method called to process the backtracking to an earlier

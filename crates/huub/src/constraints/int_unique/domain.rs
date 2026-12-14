@@ -579,8 +579,7 @@ impl<I> IntUniqueDomain<I> {
 	/// This is the form Régin's algorithm requires for both UNSAT conflicts
 	/// (no augmenting path) and value-removal explanations (SCC pruning).
 	/// `get_lit` lets the caller choose between `lit` (propagation) and
-	/// `lit_relaxed` (explanation), which live in different traits with
-	/// different context mutability.
+	/// `lit_relaxed` (explanation), which live in different traits.
 	fn build_hall_set_reason<C, A, S, F>(
 		&self,
 		ctx: &mut C,
@@ -843,7 +842,7 @@ where
 
 	fn explain(
 		&mut self,
-		ctx: &mut E::ExplanationContext<'_>,
+		ctx: &mut E::PropagationContext<'_>,
 		_lit: E::Atom,
 		data: u64,
 		reason: &mut E::ReasonSink<'_>,

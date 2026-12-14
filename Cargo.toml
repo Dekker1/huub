@@ -28,7 +28,7 @@ flatzinc-serde = { version = "0.6.0" }
 humantime = "2.4.0"
 itertools = "0.15.0"
 mimalloc = { version = "0.1.52", features = ["override"] }
-pindakaas = { version = "0.6.0", features = ["external-propagation"] }
+pindakaas = { path = "../pindakaas/crates/pindakaas", features = ["external-propagation"] }
 rangelist = "0.6.0"
 rustc-hash = "2.1.3"
 serde = "1.0.229"

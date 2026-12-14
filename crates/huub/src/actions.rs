@@ -143,10 +143,6 @@ pub trait ReasoningEngine {
 	/// Type used to represent a conflict that occurs during propagation.
 	type Conflict;
 
-	/// The context given to the constraint propagator when they are asked to
-	/// explain a reason for a change they deferred with
-	/// [`DeferReasonActions::defer`].
-	type ExplanationContext<'a>: ReasoningContext<Atom = Self::Atom> + TrailingActions;
 	/// The context given to constraint propagators to attach themselves to
 	/// changes in the state of the reasoning engine or decision variables.
 	type InitializationContext<'a>: ReasoningContext<Atom = Self::Atom> + InitActions;

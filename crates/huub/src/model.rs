@@ -683,7 +683,7 @@ impl Model {
 			status = Err(
 				SimplificationContext(&mut *self).make_conflict(subject, |ctx, sink| {
 					con_obj.explain(
-						ctx.0,
+						ctx,
 						subject.unwrap_or(false.into()),
 						data,
 						&mut sink.conditions,
@@ -867,7 +867,6 @@ impl ReasoningEngine for Model {
 	type Atom = View<bool>;
 
 	type Conflict = Conflict<View<bool>>;
-	type ExplanationContext<'a> = Self;
 	type InitializationContext<'a> = ModelInitContext<'a>;
 	type NotificationContext<'a> = Self;
 	type PropagationContext<'a> = SimplificationContext<'a>;
